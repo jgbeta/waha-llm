@@ -8,9 +8,9 @@ from pathlib import Path
 def main() -> int:
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("data/bot.sqlite3")
     with sqlite3.connect(path) as conn:
-        for table in ("inbound_jobs", "chat_history"):
+        for table, order_by in (("inbound_jobs", "received_at"), ("chat_history", "updated_at")):
             print(f"== {table} ==")
-            for row in conn.execute(f"SELECT * FROM {table} ORDER BY 1 DESC LIMIT 10"):
+            for row in conn.execute(f"SELECT * FROM {table} ORDER BY {order_by} DESC LIMIT 10"):
                 print(row)
     return 0
 

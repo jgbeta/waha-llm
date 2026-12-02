@@ -14,9 +14,12 @@ Edit `.env` and set real values for:
 ```env
 WAHA_API_KEY=...
 WAHA_DASHBOARD_PASSWORD=...
+WAHA_WEBHOOK_HMAC_KEY=...   # openssl rand -hex 32
 OPENAI_API_KEY=...
 BOT_ALLOWED_PHONES=12025550123
 ```
+
+The bot refuses to start without `WAHA_WEBHOOK_HMAC_KEY`. WAHA signs every webhook with it, and the bot rejects unsigned or mis-signed calls.
 
 Then start the stack:
 
@@ -31,6 +34,12 @@ Open `http://localhost:3000/dashboard`, start the `default` session, and scan th
 - One runtime: `uvicorn app.main:app --host 0.0.0.0 --port 8000`.
 - SQLite is the default persistent store: `/data/bot.sqlite3`.
 - PostgreSQL is optional and installed in the Docker image only when `BOT_STORE=postgres` is set before rebuild.
+- Webhook HMAC signatures are required by default. `BOT_ALLOW_UNSIGNED_WEBHOOKS=true` disables this for local tests only.
+- The bot port is bound to `127.0.0.1` on the host. WAHA reaches the bot over the internal Compose network, so the host port is only for health checks and local replays. Set `BOT_HOST_BIND=0.0.0.0` to expose it on the LAN.
+- `/health` returns 503 if the background message worker has stopped.
+- `BOT_WORKER_CONCURRENCY=4` chats are answered in parallel; messages within one chat stay in order.
+- Finished jobs are pruned after `BOT_JOB_RETENTION_SECONDS` (7 days; `0` keeps them).
+- When the in-memory queue is full, SQLite/PostgreSQL jobs are kept and processed once it drains instead of being rejected.
 - Allowlists are required by default through `BOT_ALLOWED_PHONES` or `BOT_ALLOWED_CHAT_IDS`.
 - Group chats are ignored unless `BOT_ALLOW_GROUPS=true`.
 - WAHA `@lid` chat IDs are resolved before allowlist checks.
@@ -129,7 +138,10 @@ Use memory only for tests or demos:
 BOT_STORE=memory
 BOT_HISTORY_STORE=memory
 BOT_REQUIRE_ALLOWLIST=false
+BOT_ALLOW_UNSIGNED_WEBHOOKS=true
 ```
+
+Never combine `BOT_REQUIRE_ALLOWLIST=false` and `BOT_ALLOW_UNSIGNED_WEBHOOKS=true` on a reachable host: anyone who can reach `/webhook` could make the bot message any WhatsApp number.
 
 ## Local Validation
 
@@ -157,4 +169,6 @@ docker rm -f waha-server waha-llm
 docker compose up -d --build
 ```
 
-If you use a LAN or remote host, replace `localhost` with that host name or IP address. See `RUNBOOK.md` for deployment and troubleshooting details.
+`scripts.replay_webhook` signs the payload with `WAHA_WEBHOOK_HMAC_KEY` from the environment or `.env`.
+
+If you use a LAN or remote host, replace `localhost` with that host name or IP address for WAHA. The bot port stays on `127.0.0.1` unless you set `BOT_HOST_BIND`, so run bot checks on the host itself or through an SSH tunnel. See `RUNBOOK.md` for deployment and troubleshooting details.

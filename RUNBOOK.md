@@ -5,13 +5,15 @@
 | Role | Default URL | Notes |
 |---|---|---|
 | WAHA | `http://localhost:3000` | WhatsApp session and dashboard |
-| Bot | `http://localhost:8000` | FastAPI webhook and worker |
+| Bot | `http://localhost:8000` | FastAPI webhook and worker; host port bound to `127.0.0.1` by default |
 | Bot -> WAHA | `http://waha:3000` | Internal Docker Compose network |
 | WAHA -> Bot | `http://bot:8000/webhook` | Internal webhook URL |
 | SQLite | `/data/bot.sqlite3` | Default durable jobs, dedupe, and optional chat history |
 | PostgreSQL | external host | Optional advanced store when `BOT_STORE=postgres` |
 
-For LAN or remote deployments, replace `localhost` in user-facing commands with the host IP or DNS name. Keep the internal Compose URLs as `http://waha:3000` and `http://bot:8000/webhook`.
+For LAN or remote deployments, replace `localhost` in WAHA commands with the host IP or DNS name. Keep the internal Compose URLs as `http://waha:3000` and `http://bot:8000/webhook`.
+
+The bot's host port is bound to `127.0.0.1` (`BOT_HOST_BIND`) because WAHA reaches it over the internal Compose network. Run bot `curl` checks on the Docker host, or use `ssh -L 8000:127.0.0.1:8000 <host>`. Only set `BOT_HOST_BIND=0.0.0.0` if you need LAN access, and keep HMAC enabled if you do.
 
 ## 2. Docker Names
 
@@ -43,6 +45,7 @@ Edit `.env` and set at least:
 ```env
 WAHA_API_KEY=<long random key>
 WAHA_DASHBOARD_PASSWORD=<dashboard password>
+WAHA_WEBHOOK_HMAC_KEY=<output of: openssl rand -hex 32>
 OPENAI_API_KEY=<your OpenAI or compatible key>
 BOT_ALLOWED_PHONES=12025550123
 BOT_STORE=sqlite
@@ -50,7 +53,7 @@ BOT_SQLITE_PATH=/data/bot.sqlite3
 BOT_HISTORY_STORE=sqlite
 ```
 
-`WAHA_WEBHOOK_HMAC_KEY` can stay blank for initial local validation. For real deployments, set it to a shared secret so WAHA signs webhook calls and the bot verifies them.
+`WAHA_WEBHOOK_HMAC_KEY` is required. Compose passes it to WAHA as `WHATSAPP_HOOK_HMAC_KEY`, so WAHA signs every webhook call and the bot verifies the `X-Webhook-Hmac` header. The bot refuses to start when it is blank or a placeholder, unless `BOT_ALLOW_UNSIGNED_WEBHOOKS=true` (local tests only).
 
 ## 4. Optional PostgreSQL Setup
 
@@ -68,7 +71,7 @@ PG_TABLE=table_name
 PG_CONTACT_NAME=contact_name
 ```
 
-Then rebuild the image so Docker installs `requirements-postgres.txt`:
+Then rebuild the image so Docker installs `requirements-postgres.txt` (psycopg and its connection pool):
 
 ```bash
 docker compose up -d --build
@@ -84,11 +87,32 @@ CREATE TABLE IF NOT EXISTS table_name (
     usr TEXT NOT NULL,
     msg TEXT NOT NULL,
     type TEXT NOT NULL,
-    model_info TEXT NOT NULL
+    model_info TEXT NOT NULL,
+    chat_id TEXT            -- nullable; added by the bot
 );
 ```
 
+History is kept per WhatsApp chat through the `chat_id` column, so several allowlisted chats never see each other's conversations, and `clear history` only clears the chat that sent it. On startup the bot migrates an existing five-column table in place (PostgreSQL 9.6+):
+
+```sql
+ALTER TABLE table_name ADD COLUMN IF NOT EXISTS chat_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_table_name_chat_id_dt ON table_name (chat_id, dt);
+```
+
+- The column is nullable with no default, so another app that writes to this table without `chat_id` keeps working. Code that reads `SELECT *` rows by position will see a sixth column.
+- `ALTER TABLE` needs table ownership. If `PG_USER` is not the owner, the bot refuses to start and logs the exact statement to run as the owner. A missing index privilege only logs `pg_history_index_skipped`; history still works.
+- Rows with a NULL `chat_id` (written before the migration, or by the other app) are kept but never loaded into any chat's history. If all legacy rows belong to one contact, you can assign them to that chat:
+
+```sql
+UPDATE table_name SET chat_id = '12025550123@c.us'
+WHERE chat_id IS NULL AND type = 'conversation';
+```
+
+Use the chat ID WAHA delivers for that contact. Check `chat_id` in `waha_inbound_jobs`; it can be an `@lid` value rather than `@c.us`.
+
 The bot also creates and uses `waha_inbound_jobs` for durable inbound job dedupe and retry state.
+
+To test the PostgreSQL store against a real server, point `TEST_PG_DSN` at a disposable database and run `python -m pytest tests/test_postgres_integration.py`.
 
 ## 5. Persistent Storage
 
@@ -141,17 +165,42 @@ curl http://localhost:8000/ready | python3 -m json.tool
 docker compose ps
 ```
 
-Run the bot with one Uvicorn worker. The default worker uses an in-process queue, per-chat locks, and LID cache.
+Run the bot with one Uvicorn worker process. Inside it, `BOT_WORKER_CONCURRENCY` (default `4`) worker tasks share an in-process queue, so different chats are answered in parallel. Per-chat locks keep each chat's messages in order. The queue, locks, and LID cache are in memory, which is why multiple Uvicorn processes are not supported.
+
+Worker tuning:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `BOT_WORKER_CONCURRENCY` | `4` | Chats processed in parallel. Also sizes the PostgreSQL connection pool (`+1`). |
+| `BOT_QUEUE_MAXSIZE` | `100` | In-memory queue size. With SQLite/PostgreSQL, overflow jobs stay in the store and run once the queue drains; with `BOT_STORE=memory` the webhook returns 503 so WAHA retries. |
+| `BOT_MAX_JOB_ATTEMPTS` | `3` | Retry cap for a job whose outcome could not be saved (store outage). Prevents a stuck job from re-sending replies. |
+| `BOT_JOB_RETENTION_SECONDS` | `604800` | Done/failed jobs older than this are pruned hourly. `0` disables pruning. Must be `0` or at least `BOT_DEDUPE_TTL_SECONDS`. |
+| `OPENAI_RETRIES` | `2` | Total attempts per LLM call. Only connection errors, timeouts, 408/409/429, and 5xx are retried. |
+
+`/health` returns 503 with `"worker": "stopped"` if the background message worker has exited; `/ready` includes the same check. Docker marks the container `unhealthy` but does not restart it on its own; run `docker compose restart bot`.
 
 ## 8. Webhook Test
 
-If `WAHA_WEBHOOK_HMAC_KEY` is blank, replay the sample webhook. The sample uses `12025550123@c.us`; keep that number allowlisted for this endpoint-only test, or edit `examples/webhook_message.json` to match one of your allowlisted chat IDs. To avoid sending a reply during replay testing, set `BOT_AUTOREPLY_ENABLED=false` and restart the bot first.
+Replay the sample webhook. The sample uses `12025550123@c.us`; keep that number allowlisted for this endpoint-only test, or edit `examples/webhook_message.json` to match one of your allowlisted chat IDs. To avoid sending a reply during replay testing, set `BOT_AUTOREPLY_ENABLED=false` and restart the bot first.
+
+The replay script signs the body with `WAHA_WEBHOOK_HMAC_KEY` from the environment or `.env`:
 
 ```bash
+python -m scripts.replay_webhook examples/webhook_message.json http://localhost:8000/webhook
+```
+
+Equivalent `curl`, signing manually:
+
+```bash
+KEY=$(grep '^WAHA_WEBHOOK_HMAC_KEY=' .env | cut -d= -f2-)
+SIG=$(openssl dgst -sha512 -hmac "$KEY" -hex < examples/webhook_message.json | awk '{print $NF}')
 curl -X POST http://localhost:8000/webhook \
   -H "Content-Type: application/json" \
-  -d @examples/webhook_message.json
+  -H "X-Webhook-Hmac: $SIG" \
+  --data-binary @examples/webhook_message.json
 ```
+
+An unsigned or mis-signed request returns HTTP 401.
 
 Expected response:
 
@@ -222,7 +271,10 @@ Testing-only mode:
 BOT_STORE=memory
 BOT_HISTORY_STORE=memory
 BOT_REQUIRE_ALLOWLIST=false
+BOT_ALLOW_UNSIGNED_WEBHOOKS=true
 ```
+
+Never combine `BOT_REQUIRE_ALLOWLIST=false` and `BOT_ALLOW_UNSIGNED_WEBHOOKS=true` on a reachable host: anyone who can reach `/webhook` could make the bot message any WhatsApp number.
 
 ## 11. Debug Modes
 
@@ -288,6 +340,8 @@ For PostgreSQL mode, common bot-startup causes are:
 
 If WAHA is `WORKING` but no reply is sent, check bot logs for:
 
+- `401` responses on `POST /webhook` (`Missing X-Webhook-Hmac` or `Invalid webhook HMAC`): WAHA is not signing with the bot's key. Confirm both containers see the same `WAHA_WEBHOOK_HMAC_KEY`, and check that a session created from the dashboard did not override the webhook config without an HMAC key.
+- `/health` reporting `"worker": "stopped"`, or `backlog_worker_error` / `mark_failed_error` / `job_attempts_exhausted` / `history_save_failed` in the logs: store or worker failure. Fix the store, then `docker compose restart bot` if the worker stopped.
 - `ignored_disallowed_chat`: allowlist or LID mapping issue.
 - `openai_failed`: model, API key, or provider issue.
 - `waha_post_failed`: WAHA send API issue.

@@ -1,10 +1,19 @@
 from __future__ import annotations
 
-import asyncio
-
 from openai import AsyncOpenAI
 
 from app.config import Settings
+
+
+def create_openai_client(settings: Settings) -> AsyncOpenAI:
+    # The SDK retries only retryable failures (connection errors, 408/409/429/5xx) with backoff and
+    # honors Retry-After. OPENAI_RETRIES counts total attempts, so the SDK gets one fewer retry.
+    return AsyncOpenAI(
+        api_key=settings.openai_api_key or "not-used",
+        base_url=settings.openai_base_url,
+        timeout=settings.openai_timeout_seconds,
+        max_retries=max(0, settings.openai_retries - 1),
+    )
 
 
 class ChatbotService:
@@ -18,23 +27,15 @@ class ChatbotService:
         messages.extend(trim_history(history, self.settings.bot_history_max_messages))
         messages.append({"role": "user", "content": user_text})
 
-        last_error: Exception | None = None
-        for attempt in range(1, self.settings.openai_retries + 1):
-            try:
-                response = await self.client.chat.completions.create(
-                    model=self.settings.openai_model,
-                    messages=messages,
-                    max_tokens=self.settings.openai_max_tokens,
-                )
-                content = response.choices[0].message.content
-                if not content:
-                    raise RuntimeError("OpenAI returned an empty reply")
-                return content.strip()
-            except Exception as exc:
-                last_error = exc
-                if attempt < self.settings.openai_retries:
-                    await asyncio.sleep(min(2 ** attempt, 10))
-        raise RuntimeError("OpenAI request failed") from last_error
+        response = await self.client.chat.completions.create(
+            model=self.settings.openai_model,
+            messages=messages,
+            max_tokens=self.settings.openai_max_tokens,
+        )
+        content = response.choices[0].message.content if response.choices else None
+        if not content or not content.strip():
+            raise RuntimeError("OpenAI returned an empty reply")
+        return content.strip()
 
 
 def trim_history(messages: list[dict[str, str]], max_messages: int) -> list[dict[str, str]]:

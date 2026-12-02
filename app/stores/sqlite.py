@@ -182,6 +182,15 @@ class SQLiteStore(StateStore):
         )
         await db.commit()
 
+    async def prune_jobs(self, older_than: float) -> int:
+        db = self._require_db()
+        cursor = await db.execute(
+            "DELETE FROM inbound_jobs WHERE status IN ('done', 'failed') AND updated_at < ?",
+            (older_than,),
+        )
+        await db.commit()
+        return cursor.rowcount
+
     async def load_history(self, chat_id: str) -> list[dict[str, str]]:
         if self.settings.bot_history_store == "none":
             return []
@@ -225,7 +234,7 @@ class SQLiteStore(StateStore):
         await db.execute("DELETE FROM chat_history WHERE chat_id = ?", (chat_id,))
         await db.commit()
 
-    async def log_message(self, dt: str, usr: str, msg: str, model_info: str = "") -> None:
+    async def log_message(self, chat_id: str, dt: str, usr: str, msg: str, model_info: str = "") -> None:
         return None
 
     async def check_ready(self) -> dict[str, Any]:

@@ -58,5 +58,5 @@ class MemoryStore(StateStore):
     async def clear_history(self, chat_id: str) -> None:
         self._history.pop(chat_id, None)
 
-    async def log_message(self, dt: str, usr: str, msg: str, model_info: str = "") -> None:
+    async def log_message(self, chat_id: str, dt: str, usr: str, msg: str, model_info: str = "") -> None:
         return None

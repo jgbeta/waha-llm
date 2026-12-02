@@ -31,6 +31,8 @@ async def webhook(
         event = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Webhook body must be a JSON object")
 
     event_type = event.get("event")
     event_id = str(event.get("id") or x_webhook_request_id or "")
@@ -86,11 +88,19 @@ async def webhook(
     try:
         request.app.state.queue.put_nowait(msg)
     except asyncio.QueueFull as exc:
+        if store.is_persistent:
+            # The job is already saved; the worker's backlog poll picks it up once the queue drains.
+            logger.warning("queue_full_deferred message_id=%s", message_id)
+            return {"ok": True, "queued": True, "deferred": True}
         logger.error("queue_full message_id=%s", message_id)
         await store.forget_incoming(msg)
         raise HTTPException(status_code=503, detail="Bot queue full") from exc
 
     return {"ok": True, "queued": True}
+
+
+def sign_webhook_body(key: str, raw_body: bytes) -> str:
+    return hmac.new(key.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
 
 
 def verify_hmac(raw_body: bytes, header_value: str | None, settings: Settings) -> None:
@@ -99,6 +109,6 @@ def verify_hmac(raw_body: bytes, header_value: str | None, settings: Settings) -
         return
     if not header_value:
         raise HTTPException(status_code=401, detail="Missing X-Webhook-Hmac")
-    expected = hmac.new(key.encode("utf-8"), raw_body, hashlib.sha512).hexdigest()
+    expected = sign_webhook_body(key, raw_body)
     if not hmac.compare_digest(expected, header_value.strip()):
         raise HTTPException(status_code=401, detail="Invalid webhook HMAC")

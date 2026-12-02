@@ -22,7 +22,7 @@ services:
       # Webhook delivery from WAHA to the bot service inside this Compose network.
       WHATSAPP_HOOK_URL: ${WAHA_WEBHOOK_URL:-http://bot:8000/webhook}
       WHATSAPP_HOOK_EVENTS: ${WHATSAPP_HOOK_EVENTS:-message,session.status}
-      # Leave WAHA_WEBHOOK_HMAC_KEY blank to disable HMAC. Set it on both WAHA and bot.
+      # Required: the bot refuses to start without WAHA_WEBHOOK_HMAC_KEY and rejects unsigned webhooks.
       WHATSAPP_HOOK_HMAC_KEY: ${WAHA_WEBHOOK_HMAC_KEY:-}
       WHATSAPP_HOOK_RETRIES_POLICY: ${WHATSAPP_HOOK_RETRIES_POLICY:-exponential}
       WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: ${WHATSAPP_HOOK_RETRIES_DELAY_SECONDS:-2}
@@ -83,7 +83,9 @@ services:
       WAHA_SESSION: ${WAHA_SESSION:-default}
       WAHA_WEBHOOK_URL: ${WAHA_WEBHOOK_URL:-http://bot:8000/webhook}
     ports:
-      - "${BOT_HOST_PORT:-8000}:8000"
+      # Host access is for health checks and local webhook replays only; WAHA reaches
+      # the bot over the internal Compose network. Set BOT_HOST_BIND=0.0.0.0 to expose on the LAN.
+      - "${BOT_HOST_BIND:-127.0.0.1}:${BOT_HOST_PORT:-8000}:8000"
     volumes:
       # Host path for SQLite jobs/history when BOT_STORE=sqlite.
       - ./data:/data

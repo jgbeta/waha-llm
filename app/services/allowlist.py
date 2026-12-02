@@ -35,13 +35,15 @@ class AllowlistService:
     def __init__(self, settings: Settings, waha: WAHAClient) -> None:
         self.settings = settings
         self.waha = waha
+        # Settings are fixed for the process lifetime, so parse the allowlist once.
+        self.allowed = frozenset(allowed_chat_ids_from_settings(settings))
         self._lid_cache: TTLCache[str, str] = TTLCache(maxsize=1000, ttl=settings.bot_lid_cache_ttl_seconds)
 
     async def is_allowed_chat(self, chat_id: str) -> bool:
         if chat_id.endswith("@g.us") and not self.settings.bot_allow_groups:
             return False
 
-        allowed = allowed_chat_ids_from_settings(self.settings)
+        allowed = self.allowed
         if not allowed and not self.settings.bot_require_allowlist:
             return True
         if chat_id in allowed:

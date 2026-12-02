@@ -43,6 +43,7 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("WAHA_WEBHOOK_HMAC_KEY", "WHATSAPP_HOOK_HMAC_KEY"),
     )
+    bot_allow_unsigned_webhooks: bool = False
 
     # OpenAI-compatible API
     openai_api_key: str = ""
@@ -66,6 +67,9 @@ class Settings(BaseSettings):
     bot_system_prompt: str = DEFAULT_SYSTEM_PROMPT
     bot_system_prompt_file: str | None = None
     bot_queue_maxsize: int = 100
+    bot_worker_concurrency: int = 4             # parallel chats; one chat is always handled in order
+    bot_max_job_attempts: int = 3               # per process, for jobs whose state could not be saved
+    bot_job_retention_seconds: int = 7 * 24 * 60 * 60  # prune done/failed jobs; 0 keeps them forever
     bot_dedupe_ttl_seconds: int = 24 * 60 * 60
     bot_lid_cache_ttl_seconds: int = 24 * 60 * 60
     bot_send_seen: bool = True
@@ -111,6 +115,16 @@ class Settings(BaseSettings):
     def history_limit_positive(cls, value: int) -> int:
         return max(2, value)
 
+    @field_validator("bot_worker_concurrency", "bot_max_job_attempts")
+    @classmethod
+    def at_least_one(cls, value: int) -> int:
+        return max(1, value)
+
+    @field_validator("bot_job_retention_seconds")
+    @classmethod
+    def retention_not_negative(cls, value: int) -> int:
+        return max(0, value)
+
     @field_validator("bot_lid_cache_ttl_seconds")
     @classmethod
     def lid_cache_ttl_positive(cls, value: int) -> int:
@@ -122,6 +136,9 @@ class Settings(BaseSettings):
             raise ValueError("BOT_HISTORY_STORE=sqlite requires BOT_STORE=sqlite. For BOT_STORE=postgres, set BOT_HISTORY_STORE=postgres or BOT_HISTORY_STORE=none.")
         if self.bot_history_store == "postgres" and self.bot_store != "postgres":
             raise ValueError("BOT_HISTORY_STORE=postgres requires BOT_STORE=postgres.")
+        if 0 < self.bot_job_retention_seconds < self.bot_dedupe_ttl_seconds:
+            # Pruned rows no longer dedupe, so a redelivered webhook would be answered twice.
+            raise ValueError("BOT_JOB_RETENTION_SECONDS must be 0 or at least BOT_DEDUPE_TTL_SECONDS.")
         return self
 
 
@@ -140,6 +157,11 @@ def validate_runtime_settings(settings: Settings) -> None:
     errors: list[str] = []
     if is_blank_or_placeholder(settings.waha_api_key):
         errors.append("WAHA_API_KEY must be set to a real value.")
+    if not settings.bot_allow_unsigned_webhooks and is_blank_or_placeholder(settings.waha_webhook_hmac_key):
+        errors.append(
+            "WAHA_WEBHOOK_HMAC_KEY must be set to a real shared secret, "
+            "or set BOT_ALLOW_UNSIGNED_WEBHOOKS=true to accept unsigned webhooks."
+        )
     if settings.bot_autoreply_enabled and is_blank_or_placeholder(settings.openai_api_key):
         errors.append("OPENAI_API_KEY must be set to a real value when BOT_AUTOREPLY_ENABLED=true.")
     if settings.bot_require_allowlist and not has_configured_allowlist(settings):
